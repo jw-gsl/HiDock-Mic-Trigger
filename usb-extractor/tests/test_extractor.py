@@ -12,7 +12,6 @@ from extractor import (
     HEADER,
     CMD_TRANSFER,
     CMD_QUERY_FILE_LIST,
-    MAX_PAYLOAD_SIZE,
     HiDockProtocolError,
     human_size,
     build_transfer_request,
@@ -489,24 +488,30 @@ class TestValidateFilename:
 # parse_frame — oversized payload
 # ---------------------------------------------------------------------------
 class TestParseFramePayloadLimit:
-    def test_oversized_payload_rejected(self):
-        oversized_len = MAX_PAYLOAD_SIZE + 1
+    # Only the low 24 bits of the length field are payload (the top byte is
+    # padding), so a real frame can't exceed 16 MB, below the 100 MB limit.
+    # Lower the limit to check the guard still works.
+    def test_oversized_payload_rejected(self, monkeypatch):
+        import extractor
+        monkeypatch.setattr(extractor, "MAX_PAYLOAD_SIZE", 1000)
         frame = (
             HEADER
             + struct.pack(">H", 0x0005)
             + struct.pack(">I", 1)
-            + struct.pack(">I", oversized_len)
+            + struct.pack(">I", 1001)
         )
         with pytest.raises(HiDockProtocolError, match="payload too large"):
             parse_frame(frame)
 
-    def test_max_payload_accepted(self):
-        # Exactly MAX_PAYLOAD_SIZE should not raise (even if payload bytes are short)
+    def test_max_payload_accepted(self, monkeypatch):
+        import extractor
+        monkeypatch.setattr(extractor, "MAX_PAYLOAD_SIZE", 1000)
+        # Exactly the limit should not raise (even if payload bytes are short)
         frame = (
             HEADER
             + struct.pack(">H", 0x0005)
             + struct.pack(">I", 1)
-            + struct.pack(">I", MAX_PAYLOAD_SIZE)
+            + struct.pack(">I", 1000)
             + b"\x00"  # truncated payload is fine — parse_frame just slices
         )
         cmd, req_id, payload = parse_frame(frame)

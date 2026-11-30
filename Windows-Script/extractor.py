@@ -283,6 +283,21 @@ def _sigterm_handler(signum, frame):
 signal.signal(signal.SIGTERM, _sigterm_handler)
 
 
+def split_length_field(raw: int) -> tuple[int, int]:
+    """Split a frame's 4-byte length field into (payload length, padding).
+
+    Only the low 24 bits are the payload length. The top byte counts padding
+    bytes the device sends after the payload, which belong to the frame but
+    not to the data. Most frames have no padding, so reading all 32 bits
+    used to work, until a recording's last transfer frame arrived with
+    `01 00 05 f4`: 1,524 bytes of audio plus 1 padding byte, read as a
+    16,778,740-byte payload. The download then waited for bytes that were
+    never coming and failed 1,524 bytes short, every time
+    (2026Nov30-134727-Rec82.hda, 2026-11-30).
+    """
+    return raw & 0x00FFFFFF, raw >> 24
+
+
 def parse_frame(buf: bytes) -> tuple[int, int, bytes]:
     if len(buf) < 12:
         raise HiDockProtocolError(f"short frame: {len(buf)} bytes")
@@ -290,7 +305,7 @@ def parse_frame(buf: bytes) -> tuple[int, int, bytes]:
         raise HiDockProtocolError(f"unexpected frame header: {buf[:8].hex(' ')}")
     cmd = struct.unpack(">H", buf[2:4])[0]
     req_id = struct.unpack(">I", buf[4:8])[0]
-    payload_len = struct.unpack(">I", buf[8:12])[0]
+    payload_len, _padding = split_length_field(struct.unpack(">I", buf[8:12])[0])
     if payload_len > MAX_PAYLOAD_SIZE:
         raise HiDockProtocolError(f"payload too large: {payload_len} bytes (max {MAX_PAYLOAD_SIZE})")
     payload = buf[12 : 12 + payload_len]
@@ -309,8 +324,10 @@ def extract_frames(buffer: bytes) -> tuple[list[tuple[int, int, bytes]], bytes]:
         if len(buffer) - start < 12:
             return frames, buffer[start:]
 
-        payload_len = struct.unpack(">I", buffer[start + 8 : start + 12])[0]
-        frame_len = 12 + payload_len
+        payload_len, padding = split_length_field(
+            struct.unpack(">I", buffer[start + 8 : start + 12])[0]
+        )
+        frame_len = 12 + payload_len + padding
         if len(buffer) - start < frame_len:
             return frames, buffer[start:]
 
@@ -486,7 +503,9 @@ def read_raw_response_payload(
             start = pending.find(header)
             if start == -1 or len(pending) - start < 12:
                 continue
-            payload_len = struct.unpack(">I", pending[start + 8 : start + 12])[0]
+            payload_len, padding = split_length_field(
+                struct.unpack(">I", pending[start + 8 : start + 12])[0]
+            )
             # Bounds-check the device-reported payload length the same
             # way parse_frame() does. Without this, a corrupted length
             # field causes the loop below to wait until the deadline
@@ -498,12 +517,15 @@ def read_raw_response_payload(
                 raise HiDockProtocolError(
                     f"payload too large: {payload_len} bytes (max {MAX_PAYLOAD_SIZE})"
                 )
-            total_needed = start + 12 + payload_len
             pending = pending[start:]
+            # Measured from the frame start, now at 0. This used to add
+            # `start` too, so any bytes before the frame made it wait for
+            # (and return) that many extra bytes.
+            total_needed = 12 + payload_len + padding
             started = True
 
         if total_needed is not None and len(pending) >= total_needed:
-            return pending[12:total_needed]
+            return pending[12 : 12 + payload_len]
 
     if started and payload_len is not None and len(pending) >= 12:
         available = min(len(pending) - 12, payload_len)
