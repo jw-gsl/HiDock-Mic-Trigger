@@ -81,6 +81,12 @@ Interpretation:
 - Device streams MP3 data in framed chunks.
 - Need to determine whether every chunk repeats the same framing layout and how end-of-file is signaled.
 
+### Length field: top byte is padding (2026-11-30)
+
+The 4-byte length field is two values. The low 24 bits are the payload length. The top byte is the number of padding bytes sent after the payload, which are part of the frame but not the data.
+
+Seen on the last transfer frame of `2026Nov30-134727-Rec82.hda`: `12 34 00 05 00 00 01 00 01 00 05 f4`, then 1,524 bytes of audio and 1 padding byte. Reading all 32 bits as the length gave 16,778,740, so the download waited for bytes that never came and failed 1,524 bytes short. `split_length_field()` in `extractor.py` handles it.
+
 ## Open questions
 
 - What command lists device-side `.hda` filenames?
