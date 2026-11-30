@@ -12,7 +12,6 @@ from extractor import (
     HEADER,
     CMD_TRANSFER,
     CMD_QUERY_FILE_LIST,
-    MAX_PAYLOAD_SIZE,
     HiDockProtocolError,
     human_size,
     build_transfer_request,
