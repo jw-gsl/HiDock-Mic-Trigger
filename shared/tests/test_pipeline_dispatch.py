@@ -1,6 +1,8 @@
 """Tests for backend routing decisions that affect user-visible controls."""
 from __future__ import annotations
 
+import pytest
+
 from shared import pipeline_dispatch
 
 
@@ -76,3 +78,71 @@ def test_fallback_moves_on_to_lite_when_sortformer_fails(monkeypatch):
     monkeypatch.setattr("shared.diarize_lite.diarize", lambda *a, **k: {"segments": [], "backend": "lite"})
     result = pipeline_dispatch.diarize("/tmp/m.mp3", [])
     assert result["diarization_fallback"]["used"] == "lite"
+
+
+SPEECH = [{"start": 0, "end": 1, "text": "hello"}]
+MONOLOGUE = {"backend": "nemotron", "segments": [
+    {"start": 0, "end": 1, "text": "hello", "speaker_id": 0}
+]}
+
+
+def test_valid_single_speaker_does_not_retry_even_with_count_hint(monkeypatch):
+    monkeypatch.setattr(pipeline_dispatch, "_active", lambda *_: "nemotron")
+    monkeypatch.setattr("shared.diarize_nemotron.diarize", lambda *a, **k: dict(MONOLOGUE))
+    monkeypatch.setattr(pipeline_dispatch, "_diarize_with",
+                        lambda *a, **k: pytest.fail("A monologue is not a failure"))
+    assert "diarization_fallback" not in pipeline_dispatch.diarize("meeting.mp3", SPEECH, n_speakers=7)
+
+
+def test_local_nemotron_is_first_fallback_and_preserves_context(monkeypatch):
+    _nemotron_refused(monkeypatch)
+    monkeypatch.setattr(pipeline_dispatch, "_local_fallback_backends",
+                        lambda: ["nemotron_local", "sortformer", "lite"])
+    calls = []
+    context = object()
+
+    def local(backend, path, segments, count, calendar, options):
+        calls.append((backend, path, segments, count, calendar, options))
+        return {**MONOLOGUE, "backend": backend}
+
+    monkeypatch.setattr(pipeline_dispatch, "_diarize_with", local)
+    result = pipeline_dispatch.diarize("meeting.mp3", SPEECH, 2, context, pinned_intervals=[(0, 1)])
+    assert calls == [("nemotron_local", "meeting.mp3", SPEECH, 2, context, {"pinned_intervals": [(0, 1)]})]
+    assert result["diarization_fallback"]["used"] == "nemotron_local"
+
+
+@pytest.mark.parametrize("bad_result", [None, {}, {"segments": []},
+    {"segments": MONOLOGUE["segments"], "diarization_warning": "no_speech_turns"}])
+def test_unusable_remote_result_tries_local(monkeypatch, bad_result):
+    monkeypatch.setattr(pipeline_dispatch, "_active", lambda *_: "nemotron")
+    monkeypatch.setattr("shared.diarize_nemotron.diarize", lambda *a, **k: bad_result)
+    monkeypatch.setattr(pipeline_dispatch, "_local_fallback_backends", lambda: ["lite"])
+    monkeypatch.setattr(pipeline_dispatch, "_diarize_with", lambda *a, **k: dict(MONOLOGUE))
+    assert pipeline_dispatch.diarize("meeting.mp3", SPEECH)["diarization_fallback"]["used"] == "lite"
+
+
+def test_broken_local_nemotron_then_sortformer_then_lite(monkeypatch):
+    _nemotron_refused(monkeypatch)
+    monkeypatch.setattr(pipeline_dispatch, "_local_fallback_backends",
+                        lambda: ["nemotron_local", "sortformer", "lite"])
+    calls = []
+
+    def local(backend, *args):
+        calls.append(backend)
+        if backend != "lite":
+            raise ImportError("incompatible package")
+        return dict(MONOLOGUE)
+
+    monkeypatch.setattr(pipeline_dispatch, "_diarize_with", local)
+    result = pipeline_dispatch.diarize("meeting.mp3", SPEECH)
+    assert calls == ["nemotron_local", "sortformer", "lite"]
+    assert [row["backend"] for row in result["diarization_fallback"]["attempts"]] == [
+        "nemotron", "nemotron_local", "sortformer"]
+
+
+def test_all_failures_are_reported(monkeypatch):
+    _nemotron_refused(monkeypatch)
+    monkeypatch.setattr(pipeline_dispatch, "_local_fallback_backends", list)
+    with pytest.raises(RuntimeError, match="No diarization backend succeeded") as exc:
+        pipeline_dispatch.diarize("meeting.mp3", SPEECH)
+    assert "401" in str(exc.value.__cause__)

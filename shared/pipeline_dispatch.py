@@ -5,13 +5,11 @@ routes calls to the right backend for each stage:
 
   - Voice Activity Detection  →  Silero | TEN VAD
   - Transcription             →  Whisper | Parakeet
-  - Diarization               →  Lite (diarize_lite) | Sortformer
+  - Diarization               →  Ember Nemotron | local Nemotron | Sortformer | Lite | pyannote
 
-Each dispatcher function silently falls back to the current default
-if the selected backend's package isn't installed — so switching
-Active to Parakeet without having clicked Install surfaces a clean
-error in the app rather than a cryptic ImportError deep in a
-transcription stack trace.
+Nemotron failures fall through installed local engines, recording the actual
+backend and failed attempts in the sidecar. Other stages retain their selected
+backend behavior. Successful monologues do not trigger fallback.
 """
 from __future__ import annotations
 
@@ -29,7 +27,7 @@ def _active(stage: str, default: str) -> str:
     try:
         from shared.models import load_pipeline_backends
         return load_pipeline_backends().get(stage, default)
-    except Exception:
+    except Exception:  # noqa: BLE001 - preferences may be absent or unreadable
         return default
 
 
@@ -95,39 +93,33 @@ def diarize(
     crashes on whichever backend the user happens to have selected.
     """
     backend = _active("diarization", "lite")
-    if backend == "nemotron":
-        # Remote 8-speaker diarizer on an NVIDIA host (sidecar over the
-        # local network). Absorbs the Sortformer refinements like pyannote.
-        from shared.diarize_nemotron import diarize as nemotron_diarize
-        try:
-            return nemotron_diarize(
-                audio_path,
-                whisper_segments,
-                n_speakers=n_speakers,
-                calendar_context=calendar_context,
-                **backend_options,
-            )
-        except Exception as exc:  # noqa: BLE001 - fall back rather than lose speakers
-            # The Spark refused us (no token after a migration: HTTP 401) or
-            # isn't reachable. Failing here used to leave the whole meeting
-            # under one speaker; on-Mac detection is worse than Nemotron but
-            # far better than that. The result says so, for the app to show.
-            import sys
-            last_error: Exception = exc
-            for fallback in _local_fallback_backends():
-                print(f"Nemotron unavailable ({exc}); detecting speakers on this Mac with {fallback}",
-                      file=sys.stderr)
-                try:
-                    result = _diarize_with(fallback, audio_path, whisper_segments, n_speakers,
+    if backend in ("nemotron", "nemotron_local"):
+        candidates = [backend] + [name for name in _local_fallback_backends() if name != backend]
+        failures = []
+        last_error = None
+        for candidate in candidates:
+            try:
+                if candidate == "nemotron":
+                    from shared.diarize_nemotron import diarize as remote_diarize
+                    result = remote_diarize(audio_path, whisper_segments, n_speakers=n_speakers,
+                                            calendar_context=calendar_context, **backend_options)
+                else:
+                    result = _diarize_with(candidate, audio_path, whisper_segments, n_speakers,
                                            calendar_context, backend_options)
-                except Exception as fallback_error:  # noqa: BLE001 - try the next one
-                    print(f"{fallback} failed too: {fallback_error}", file=sys.stderr)
-                    last_error = fallback_error
-                    continue
-                result["diarization_fallback"] = {"wanted": "nemotron", "used": fallback,
-                                                  "reason": str(exc)[:300]}
-                return result
-            raise last_error
+                _validate_diarization(result, whisper_segments)
+            except Exception as exc:  # noqa: BLE001 - continue after any backend failure
+                last_error = exc
+                failures.append({"backend": candidate, "reason": str(exc)[:300]})
+                print(f"{candidate} diarization failed; trying the next installed local backend: {exc}",
+                      file=sys.stderr)
+                continue
+            if failures:
+                result["diarization_fallback"] = {
+                    "wanted": backend, "used": candidate, "reason": failures[0]["reason"],
+                    "attempts": failures,
+                }
+            return result
+        raise RuntimeError("No diarization backend succeeded") from last_error
     if backend == "pyannote":
         # Clusters embeddings globally instead of predicting a fixed speaker set
         # per window, so speaker count is an outcome rather than a capped
@@ -147,14 +139,8 @@ def diarize(
         # explicit count post-hoc: stitched global labels are merged down to
         # n_speakers by voice similarity (see diarize_sortformer). No need to
         # reroute count-based re-detects through the lite backend anymore.
-        from shared.diarize_sortformer import diarize as sortformer_diarize
-        return sortformer_diarize(
-            audio_path,
-            whisper_segments,
-            n_speakers=n_speakers,
-            calendar_context=calendar_context,
-            **backend_options,
-        )
+        return _diarize_with(backend, audio_path, whisper_segments, n_speakers,
+                              calendar_context, backend_options)
     from shared.diarize_lite import diarize as lite_diarize
     return lite_diarize(
         audio_path,
@@ -173,7 +159,7 @@ def active_pipeline() -> dict[str, str]:
     try:
         from shared.models import load_pipeline_backends
         return load_pipeline_backends()
-    except Exception:
+    except Exception:  # noqa: BLE001 - preferences may be absent or unreadable
         return {
             "transcription": "whisper",
             "diarization": "lite",
@@ -182,13 +168,36 @@ def active_pipeline() -> dict[str, str]:
         }
 
 
+def _validate_diarization(result, whisper_segments):
+    """A monologue is valid. Empty/placeholder output for known text is not."""
+    if not isinstance(result, dict) or not isinstance(result.get("segments"), list):
+        raise TypeError("Invalid diarization result")
+    has_text = any((segment.get("text") or "").strip() for segment in whisper_segments)
+    if has_text and (result.get("diarization_warning") == "no_speech_turns"
+                     or not any((segment.get("text") or "").strip()
+                                and (segment.get("speaker") is not None
+                                     or segment.get("speaker_id") is not None)
+                                for segment in result["segments"])):
+        raise RuntimeError("Diarizer returned no speaker turns for transcribed speech")
+
+
 def _local_fallback_backends() -> list[str]:
-    """On-Mac diarizers to try in order: Sortformer if installed, then Lite."""
+    """Installed local engines, ordered without downloading anything at failure time."""
     import importlib.util
-    return (["sortformer"] if importlib.util.find_spec("nemo") is not None else []) + ["lite"]
+
+    from shared.diarization_runtime import available
+    candidates = ["nemotron_local"] if available("nemotron_local") else []
+    if available("sortformer") or importlib.util.find_spec("nemo") is not None:
+        candidates.append("sortformer")
+    return candidates + ["lite"]
 
 
 def _diarize_with(backend, audio_path, whisper_segments, n_speakers, calendar_context, backend_options):
+    from shared.diarization_runtime import available
+    from shared.diarization_runtime import diarize as local_diarize
+    if backend == "nemotron_local" or (backend == "sortformer" and available("sortformer")):
+        return local_diarize(backend, audio_path, whisper_segments, n_speakers=n_speakers,
+                             calendar_context=calendar_context, **backend_options)
     if backend == "sortformer":
         from shared.diarize_sortformer import diarize as sortformer_diarize
         return sortformer_diarize(audio_path, whisper_segments, n_speakers=n_speakers,

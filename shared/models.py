@@ -264,6 +264,7 @@ MODEL_REGISTRY = {
         "stage_label": "Speaker Diarization",
         "category": "pipeline",
         "backend_key": "sortformer",
+        "local_runtime": "sortformer",
         "nemo_model": True,
         "nemo_model_name": "nvidia/diar_sortformer_4spk-v1",
         "pip_package": "nemo-toolkit",
@@ -300,6 +301,21 @@ MODEL_REGISTRY = {
         "size_mb": 0,
         "depends_on": "Sidecar service on the NVIDIA host (see docs/REMOTE-NEMOTRON.md)",
         "description": "Open-weight 100M-param diarizer, #1 on Voice Arena Diarization-Bench (14.72% DER with overlap). Up to 8 speakers, arrival-time-ordered stable labels, strong overlap handling. Inference runs on your NVIDIA host over the local network — audio never leaves it; nothing is sent to the cloud.",
+    },
+    "diarize_nemotron_local": {
+        "name": "Nemotron 3 — on this Mac (CPU fallback)",
+        "stage": "diarization",
+        "stage_label": "Speaker Diarization",
+        "category": "pipeline",
+        "backend_key": "nemotron_local",
+        "local_runtime": "nemotron_local",
+        "pip_package": "transformers",
+        "pip_import_name": "transformers",
+        "size_mb": 2500,
+        "licence": "OpenMDW 1.1 (commercial use allowed)",
+        "distributable": True,
+        "depends_on": "Isolated local Python runtime, installed with this model",
+        "description": "Nemotron runs on this Mac's CPU, with up to 8 speakers and no network needed after installation. Ember remains the faster primary; this is the first fallback if it fails, followed by installed Sortformer and Lite. A valid one-speaker recording does not trigger fallback.",
     },
     "speaker_embed": {
         "name": "TitaNet",
@@ -471,6 +487,8 @@ def ensure_model_code(info: dict) -> None:
     """Clone a model's code at its pinned commit, if it needs code and lacks it."""
     if _code_present(info):
         return
+    if os.environ.get("HIDOCK_MODELS_OFFLINE") == "1":
+        raise FileNotFoundError("Model code is not installed; local inference is offline")
     import subprocess
     dest = MODELS_DIR / info["code_dir"]
     if dest.exists():
@@ -508,6 +526,8 @@ def download_model_if_needed(
             return dest
         print(f"Existing {filename} failed integrity check; downloading again", file=sys.stderr)
 
+    if os.environ.get("HIDOCK_MODELS_OFFLINE") == "1":
+        raise FileNotFoundError(f"{filename} is not installed; local inference is offline")
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(".downloading")
 
@@ -837,6 +857,7 @@ def get_model_status() -> dict[str, dict]:
     registry — so adding/removing selections doesn't require code edits.
     """
     backends = load_pipeline_backends()
+    _ensure_repo_on_path()
     statuses = {}
     for key, info in MODEL_REGISTRY.items():
         stage = info.get("stage", "other")
@@ -870,6 +891,12 @@ def get_model_status() -> dict[str, dict]:
             installed = _python_module_available(import_name)
             file_size = 0
             filename = info.get("filename")
+            url = None
+        elif info.get("local_runtime"):
+            from shared.diarization_runtime import available
+            installed = available(info["local_runtime"])
+            file_size = 0
+            filename = info.get("nemo_model_name") or info["local_runtime"]
             url = None
         elif info.get("pip_package"):
             import_name = info.get("pip_import_name") or info.get("pip_package")
@@ -960,6 +987,10 @@ def delete_model(model_key: str) -> bool:
     if model_key not in MODEL_REGISTRY:
         return False
     info = MODEL_REGISTRY[model_key]
+    if info.get("local_runtime"):
+        _ensure_repo_on_path()
+        from shared.diarization_runtime import delete
+        return delete(info["local_runtime"])
     if info.get("built_in"):
         return False
     if "filename" not in info:
@@ -996,6 +1027,12 @@ def _cli():
             sys.exit(1)
         info = MODEL_REGISTRY[key]
         try:
+            if info.get("local_runtime"):
+                _ensure_repo_on_path()
+                from shared.diarization_runtime import install
+                install(info["local_runtime"])
+                print(json.dumps({"ok": True, "local_runtime_installed": info["local_runtime"]}))
+                return
             # Built-in models never need downloading.
             if info.get("built_in"):
                 print(json.dumps({"ok": True, "built_in": True}))
