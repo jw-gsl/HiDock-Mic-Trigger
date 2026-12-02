@@ -75,6 +75,8 @@ def test_failed_worker_does_not_leak_private_logs(installed, monkeypatch):
 def test_failed_install_never_marks_ready(installed, monkeypatch):
     def fail(*args, **kwargs):
         raise subprocess.CalledProcessError(1, "pip")
+    # CI runs 3.11, where install() would stop earlier looking for a 3.12+ interpreter.
+    monkeypatch.setattr(runtime, "_base_python", lambda: "python3")
     monkeypatch.setattr(runtime.subprocess, "run", fail)
     with pytest.raises(subprocess.CalledProcessError):
         runtime.install("nemotron_local")
