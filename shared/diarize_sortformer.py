@@ -364,7 +364,12 @@ def _load_diarizer():
             "Sortformer as the active diarization backend."
         ) from e
 
-    model = SortformerEncLabelModel.from_pretrained(model_name=_DIAR_MODEL_NAME)
+    import os
+    local_model = os.environ.get("HIDOCK_SORTFORMER_MODEL_PATH")
+    if local_model:
+        model = SortformerEncLabelModel.restore_from(local_model, map_location="cpu")
+    else:
+        model = SortformerEncLabelModel.from_pretrained(model_name=_DIAR_MODEL_NAME)
     # Force CPU — Sortformer's conv2d stack hits
     # `convolution_overrideable` on torch MPS and either fails or silently
     # produces garbage. MPS would help inference speed, but correctness

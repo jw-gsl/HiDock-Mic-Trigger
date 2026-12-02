@@ -266,45 +266,10 @@ def transcribe_file(
                         f"Calendar context unavailable (voice-only fallback): {context_error}",
                         file=sys.stderr,
                     )
-                from shared.diarize_lite import diarize as run_diarize
-                from shared.voice_library_lite import identify_speakers
-                from shared.audio_utils import load_audio, extract_embedding, segment_audio
-
+                from shared.pipeline_dispatch import diarize as run_diarize
                 diarized_result = run_diarize(
-                    mp3_path,
-                    whisper_dicts,
-                    calendar_context=calendar_context,
+                    mp3_path, whisper_dicts, calendar_context=calendar_context,
                 )
-
-                # Try to identify speakers from voice library
-                audio = load_audio(mp3_path, sr=16000)
-                speaker_segments = {}
-                for seg in diarized_result["segments"]:
-                    spk = seg["speaker"]
-                    if spk not in speaker_segments:
-                        speaker_segments[spk] = []
-                    speaker_segments[spk].append((seg["start"], seg["end"]))
-
-                speaker_embeddings = {}
-                for spk, segs in speaker_segments.items():
-                    chunks = segment_audio(audio, 16000, segs)
-                    if chunks:
-                        import numpy as np
-                        combined = np.concatenate(chunks)
-                        speaker_embeddings[spk] = extract_embedding(combined, sr=16000)
-
-                if speaker_embeddings:
-                    import numpy as np
-                    emb_list = list(speaker_embeddings.values())
-                    spk_list = list(speaker_embeddings.keys())
-                    ids = identify_speakers(
-                        emb_list,
-                        allowed_names=getattr(calendar_context, "candidate_names", None),
-                    )
-                    for i, spk in enumerate(spk_list):
-                        name, conf = ids[i]
-                        if name is not None:
-                            diarized_result["speaker_names"][spk] = name
 
                 if calendar_context is not None and hasattr(calendar_context, "to_metadata"):
                     diarized_result["calendar_context"] = calendar_context.to_metadata()

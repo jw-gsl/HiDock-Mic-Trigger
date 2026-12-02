@@ -1,9 +1,8 @@
 """Nemotron 3 Diarization — remote backend (HTTP sidecar on an NVIDIA host).
 
-Nemotron 3 Diarization (nvidia/Nemotron-3-Diarization, OpenMDW 1.1) runs only
-on NVIDIA GPUs (Ampere+; the DGX Spark is officially supported). The Mac has
-no NVIDIA GPU, so this backend is a thin client: it POSTs the 16 kHz waveform
-to the sidecar on ember over the tailnet and consumes the turns it gets back.
+This backend uses the CUDA sidecar on ember, sending a 16 kHz waveform over
+the tailnet and consuming its speaker turns. Local CPU inference uses the
+separate native Transformers implementation in diarize_nemotron_local.py.
 
 Everything after "who spoke when" is deliberately shared with the Sortformer
 and pyannote backends — segment assignment, voice-library naming, collision
@@ -30,7 +29,6 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-
 
 _DEFAULT_ENDPOINT = "http://ember.tail17bf47.ts.net:8890/diarize"
 _TIMEOUT_S = 1800.0  # a two-hour meeting is still minutes on GPU, but bound it
@@ -187,22 +185,8 @@ def diarize(
     separated by voice embedding (reuse of Sortformer's helpers below).
     """
     from shared.audio_utils import load_audio
-    from shared.diarize_sortformer import (
-        _assign_speakers_segment_level,
-        _assign_speakers_word_level,
-        _prune_empty_speakers,
-        _resolve_speaker_names,
-        _split_labels_to_count,
-    )
-    from shared.diarize_lite import (
-        _MAX_MERGED_SEGMENT_SECONDS,
-        _anonymize_non_speech,
-        _split_long_segments,
-    )
-
     audio_path = Path(audio_path)
     audio = load_audio(audio_path, sr=16000)
-
     # Ship 16 kHz mono as 16-bit FLAC. It was 32-bit float WAV: 666 MB for a
     # 3-hour meeting, which over a slow tailnet link (60 KB/s via a relay)
     # took hours to upload and looked like a hang. FLAC is lossless at the
@@ -211,15 +195,36 @@ def diarize(
     # size. (Sending the original file was smaller still but only 92% agreed,
     # because the sidecar then resamples it differently.)
     import io
+
     import soundfile as sf
 
     buf = io.BytesIO()
     sf.write(buf, audio, 16000, format="FLAC", subtype="PCM_16")
-
     profile = _nemotron_config().get("profile", "offline")
     t0 = time.time()
     response = _post_diarize(buf.getvalue(), profile, filename="audio.flac", content_type="audio/flac")
-    remote_s = response.get("inference_s", round(time.time() - t0, 1))
+    response.setdefault("inference_s", round(time.time() - t0, 1))
+    response.setdefault("profile", profile)
+    return format_result(audio_path, audio, whisper_segments, response, n_speakers, calendar_context)
+
+
+def format_result(audio_path, audio, whisper_segments, response, n_speakers=None,
+                  calendar_context=None, *, backend="nemotron"):
+    """Share segment assignment and identity handling between remote/local inference."""
+    from shared.diarize_lite import (
+        _MAX_MERGED_SEGMENT_SECONDS,
+        _anonymize_non_speech,
+        _split_long_segments,
+    )
+    from shared.diarize_sortformer import (
+        _assign_speakers_segment_level,
+        _assign_speakers_word_level,
+        _prune_empty_speakers,
+        _resolve_speaker_names,
+        _split_labels_to_count,
+    )
+
+    inference_s = response.get("inference_s", 0)
 
     raw_turns = _turns_from_response(response)
     if not raw_turns:
@@ -247,7 +252,8 @@ def diarize(
             "speaker_names": {"0": "Speaker 1"},
             "speaker_meta": {"0": {"source": "generic", "confidence": None, "verified": False}},
             "speaker_embeddings": {},
-            "backend": "nemotron",
+            "backend": backend,
+            "diarization_warning": "no_speech_turns",
         }
 
     # Merge consecutive same-speaker turns (sidecar post-processing can split
@@ -342,8 +348,8 @@ def diarize(
     )
 
     print(
-        f"nemotron: {len(turns)} turns, {len(speaker_names)} speakers, "
-        f"{len(audio)/16000:.0f}s audio, remote {remote_s}s, "
+        f"{backend}: {len(turns)} turns, {len(speaker_names)} speakers, "
+        f"{len(audio)/16000:.0f}s audio, inference {inference_s}s, "
         f"{len(segments_out)} output segments",
         file=sys.stderr,
     )
@@ -355,8 +361,8 @@ def diarize(
         "speaker_meta": speaker_meta,
         "speaker_embeddings": speaker_embeddings,
         "speaker_embedding_model": _naming_model,
-        "backend": "nemotron",
+        "backend": backend,
         "speaker_count_strategy": "manual" if n_speakers else "arrival-order",
-        "remote_inference_s": remote_s,
-        "remote_profile": profile,
+        **({"remote_inference_s": inference_s, "remote_profile": response.get("profile", "offline")}
+           if backend == "nemotron" else {"local_inference_s": inference_s, "inference_device": "cpu"}),
     }
